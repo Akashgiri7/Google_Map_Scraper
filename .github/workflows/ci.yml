@@ -27,4 +27,4 @@ jobs:
         run: ruff check .
 
       - name: Run unit tests
-        run: pytest -v
+        run: python -m pytest -v
