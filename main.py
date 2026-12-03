@@ -1,11 +1,22 @@
-import datetime
-import asyncio
-from playwright.async_api import async_playwright
-from dataclasses import dataclass, asdict, field
-import pandas as pd
 import argparse
+import asyncio
+import contextlib
+import datetime
 import os
 import sys
+from dataclasses import asdict, dataclass, field
+
+import pandas as pd
+from playwright.async_api import (
+    Error as PlaywrightError,
+)
+from playwright.async_api import (
+    TimeoutError as PlaywrightTimeoutError,
+)
+from playwright.async_api import (
+    async_playwright,
+)
+
 
 @dataclass
 class Business:
@@ -87,7 +98,7 @@ def extract_coordinates_from_url(url: str) -> tuple[float, float]:
         coordinates = url.split('/@')[-1].split('/')[0]
         # return latitude, longitude
         return float(coordinates.split(',')[0]), float(coordinates.split(',')[1])
-    except Exception:
+    except (ValueError, IndexError, AttributeError):
         return None, None
 
 async def scrape_listing_details(context, url: str, search_query: str, sem: asyncio.Semaphore, progress_info: dict) -> Business:
@@ -102,8 +113,8 @@ async def scrape_listing_details(context, url: str, search_query: str, sem: asyn
             # Wait for either the main header or a short duration
             try:
                 await page.wait_for_selector(name_attribute, timeout=15000)
-            except Exception:
-                pass
+            except PlaywrightTimeoutError:
+                print(f"Timed out waiting for business header on {url[:45]}...")
             
             business = Business()
             
@@ -154,7 +165,7 @@ async def scrape_listing_details(context, url: str, search_query: str, sem: asyn
                     raw_count = await page.locator(review_count_xpath).first.inner_text()
                     raw_count = raw_count.split()[0].replace(',', '').strip()
                     business.reviews_count = int(raw_count)
-                except Exception:
+                except (ValueError, IndexError, AttributeError):
                     business.reviews_count = None
             else:
                 business.reviews_count = None
@@ -166,7 +177,7 @@ async def scrape_listing_details(context, url: str, search_query: str, sem: asyn
                     raw_avg = await page.locator(reviews_average_xpath).first.get_attribute('aria-label')
                     raw_avg = raw_avg.split()[0].replace(',', '.').strip()
                     business.reviews_average = float(raw_avg)
-                except Exception:
+                except (ValueError, IndexError, AttributeError):
                     business.reviews_average = None
             else:
                 business.reviews_average = None
@@ -185,12 +196,24 @@ async def scrape_listing_details(context, url: str, search_query: str, sem: asyn
             print(f"[{progress_info['completed']}/{progress_info['total']}] Scraped: {business.name[:50]}")
             return business
             
-        except Exception as e:
+        except (PlaywrightError, ValueError) as e:
             progress_info["completed"] += 1
             print(f"[{progress_info['completed']}/{progress_info['total']}] Error scraping details: {e}")
             return None
         finally:
             await page.close()
+
+def load_search_queries(search_arg: str | None) -> list[str]:
+    """Load search queries from CLI argument or input.txt."""
+    if search_arg:
+        return [search_arg]
+
+    input_file_path = os.path.join(os.getcwd(), 'input.txt')
+    if os.path.exists(input_file_path):
+        with open(input_file_path, 'r', encoding='utf-8') as file:
+            return [line.strip() for line in file if line.strip()]
+
+    return []
 
 async def run_scraper():
     # Force UTF-8 stdout
@@ -214,19 +237,10 @@ async def run_scraper():
     else:
         headless = args.headless
 
-    if args.search:
-        search_list = [args.search]
-    else:
-        search_list = []
-        input_file_name = 'input.txt'
-        input_file_path = os.path.join(os.getcwd(), input_file_name)
-        if os.path.exists(input_file_path):
-            with open(input_file_path, 'r', encoding='utf-8') as file:
-                search_list = [line.strip() for line in file.readlines() if line.strip()]
-                
-        if len(search_list) == 0:
-            print('Error occurred: You must either pass the -s search argument, or add searches to input.txt')
-            sys.exit()
+    search_list = load_search_queries(args.search)
+    if len(search_list) == 0:
+        print('Error occurred: You must either pass the -s search argument, or add searches to input.txt')
+        sys.exit()
 
     total = args.total if args.total else 1_000_000
     parallel_limit = args.parallel
@@ -263,10 +277,8 @@ async def run_scraper():
             listing_selector = 'a[href*="/maps/place/"]'
             
             if await search_page.locator(listing_selector).count() > 0:
-                try:
+                with contextlib.suppress(PlaywrightError):
                     await search_page.locator(listing_selector).first.hover()
-                except Exception:
-                    pass
 
             previously_counted = 0
             while True:
@@ -327,7 +339,7 @@ async def run_scraper():
 def main():
     try:
         asyncio.run(run_scraper())
-    except Exception as e:
+    except (PlaywrightError, OSError, RuntimeError) as e:
         print(f"Fatal error: {e}")
 
 if __name__ == "__main__":
